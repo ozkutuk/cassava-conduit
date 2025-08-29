@@ -38,6 +38,8 @@ library
                     ,   conduit                 >= 1.3 && < 1.5
                     ,   mtl                     >= 2.2.1 && < 2.6
                     ,   text                    == 1.2.* || >=2.0 && <2.9
+                    ,   unordered-containers
+                    ,   vector
 
     ghc-options:        -Wall
 

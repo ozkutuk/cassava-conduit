@@ -24,6 +24,9 @@ module Data.Csv.Conduit (
   , fromNamedCsvStreamError
   , fromNamedCsvStreamErrorNoThrow
   , toCsv
+  , header
+  , fromNamedCsvNoHeader
+  , fromNamedCsvNoHeaderLiftError
   ) where
 
 import LocalPrelude
@@ -33,12 +36,16 @@ import Control.Monad.Error.Class (MonadError(..))
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
-import Data.Conduit (ConduitT, await, yield)
+import Data.Conduit (ConduitT, await, yield, leftover)
 import Data.Conduit.List (map, mapM)
-import Data.Csv (FromNamedRecord, FromRecord, ToRecord, DecodeOptions, EncodeOptions, HasHeader, encodeWith)
-import Data.Csv.Incremental (HeaderParser(..), Parser(..), decodeByNameWith, decodeWith)
+import Data.Csv (FromNamedRecord, FromRecord, ToRecord, DecodeOptions, EncodeOptions, HasHeader(..), encodeWith, Header, parseNamedRecord, Record, NamedRecord)
+import Data.Csv.Incremental (HeaderParser(..), Parser(..), decodeByNameWith, decodeWith, decodeHeaderWith, decodeWithP)
 import Data.Foldable (mapM_)
 import qualified Data.Text as T
+import Data.Void (Void)
+import Data.Functor (($>))
+import qualified Data.HashMap.Strict as HM
+import qualified Data.Vector as V
 
 data CsvParseError =
     CsvParseError BS.ByteString T.Text
@@ -90,6 +97,40 @@ fromNamedCsv = fromNamedCsvLiftError id
 --
 fromNamedCsvLiftError :: (FromNamedRecord a, MonadError e m) => (CsvParseError -> e) -> DecodeOptions -> ConduitT BS.ByteString a m ()
 fromNamedCsvLiftError f opts = {-# SCC fromNamedCsv_p #-} terminatingStreamHeaderParser f $ decodeByNameWith opts
+
+-- | Given an input stream of CSV data, returns the header. The input stream is consumed just
+-- enough to parse the header. Therefore, the row data can further be parsed from the input stream
+-- using 'fromNamedCsvNoHeader'.
+header :: MonadError CsvParseError m => DecodeOptions -> ConduitT BS.ByteString Void m Header
+header opts = headerParser id $ decodeHeaderWith opts
+
+-- | Same as 'fromNamedCsv', but operates on CSV data that does /not/ have header.
+-- The CSV data is parsed based on the header provided explicitly as the function argument. This
+-- is primarily useful if you have already parsed the header at a prior time and later want to
+-- continue parsing the row data using that header.
+fromNamedCsvNoHeader :: (FromNamedRecord a, MonadError CsvParseError m) => DecodeOptions -> Header -> ConduitT BS.ByteString a m ()
+fromNamedCsvNoHeader = fromNamedCsvNoHeaderLiftError id
+
+-- | Same as 'fromNamedCsvLiftError', but operates on CSV data that does /not/ have header.
+-- The CSV data is parsed based on the header provided explicitly as the function argument. This
+-- is primarily useful if you have already parsed the header at a prior time and later want to
+-- continue parsing the row data using that header.
+fromNamedCsvNoHeaderLiftError :: (FromNamedRecord a, MonadError e m) => (CsvParseError -> e) -> DecodeOptions -> Header -> ConduitT BS.ByteString a m ()
+fromNamedCsvNoHeaderLiftError f opts h = terminatingStreamParser f (decodeByNameWith' opts h)
+
+-- Same as 'Data.Csv.decodeByNameWith', but operates on CSV data that does not have header.
+-- This is used as the basis for 'fromNamedCsvNoHeader' family of Conduits. Ideally this should
+-- be provided by cassava itself.
+decodeByNameWith' :: FromNamedRecord a
+                 => DecodeOptions  -- ^ Decoding options
+                 -> Header
+                 -> Parser a
+decodeByNameWith' opts h = decodeWithP (parseNamedRecord . toNamedRecord h) opts NoHeader
+
+-- Copied from (since cassava does not export it):
+-- https://hackage-content.haskell.org/package/cassava-0.5.4.0/docs/src/Data.Csv.Types.html#toNamedRecord
+toNamedRecord :: Header -> Record -> NamedRecord
+toNamedRecord hdr v = HM.fromList . V.toList $ V.zip hdr v
 
 -- |
 -- Same as 'fromCsv' but allows for errors to be handled in the pipeline instead
@@ -152,6 +193,15 @@ streamParserNoThrow (Many rs p)          = {-# SCC streamParserNoThrow_Many_p #-
   more <- await
   streamParserNoThrow . p $ fromMaybe BS.empty more
 streamParserNoThrow (Done rs)            = {-# SCC streamParserNoThrow_Done_p #-} mapM_ (yield . first (Right . CsvStreamRecordParseError . T.pack)) rs
+
+headerParser
+  :: (Monad m, MonadError e m)
+  => (CsvParseError -> e)
+  -> HeaderParser BS.ByteString
+  -> ConduitT BS.ByteString Void m Header
+headerParser f (FailH rest errMsg) = lift . throwError . f . CsvParseError rest . T.pack $ errMsg
+headerParser f (PartialH p) = await >>= headerParser f . p . fromMaybe BS.empty
+headerParser _ (DoneH header' p) = leftover p $> header'
 
 terminatingStreamHeaderParser
   :: (Monad m, MonadError e m)
